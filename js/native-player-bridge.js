@@ -61,10 +61,13 @@ export function onNativeSkipPrevious(fn) { listeners.skipPrevious.push(fn); }
 export function onNativeTrackAdvanced(fn) { listeners.trackAdvanced.push(fn); }
 
 function trackPayload(song) {
+  const seconds = Number(song.duration) || 0;
   return {
     url: song.streamUrl,
     title: song.title || "",
     artist: song.artist || "",
+    album: song.album || "",
+    durationMs: seconds > 0 ? Math.round(seconds * 1000) : 0,
     artworkUrl: song.coverArtUrl || "",
     trackId: String(song.id || ""),
   };
@@ -144,6 +147,8 @@ export async function nativePlay(song, nextSong = null, options = {}) {
     payload.nextUrl = next.url;
     payload.nextTitle = next.title;
     payload.nextArtist = next.artist;
+    payload.nextAlbum = next.album;
+    payload.nextDurationMs = next.durationMs;
     payload.nextArtworkUrl = next.artworkUrl;
     payload.nextTrackId = next.trackId;
   }
@@ -163,6 +168,8 @@ export async function nativeSetNextTrack(song, options = {}) {
     nextUrl: next.url,
     nextTitle: next.title,
     nextArtist: next.artist,
+    nextAlbum: next.album,
+    nextDurationMs: next.durationMs,
     nextArtworkUrl: next.artworkUrl,
     nextTrackId: next.trackId,
   };

@@ -37,6 +37,20 @@ publish_gh() {
     "$GH_BIN" release create "$TAG" "$APK" --repo "$REPO" --title "TuneFriend ${TAG}" --notes-file "$NOTES" --latest
 }
 
+upload_apk() {
+  local id="$1"
+  local code
+  code=$(curl -sS -o /tmp/tf-asset.json -w "%{http_code}" -X POST \
+    -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+    -H "Content-Type: application/vnd.android.package-archive" \
+    --data-binary @"${APK}" \
+    "https://uploads.github.com/repos/${REPO}/releases/${id}/assets?name=TuneFriend-v${VERSION}.apk")
+  if [[ "$code" != "201" ]]; then
+    echo "APK upload failed: HTTP ${code}" >&2
+    exit 1
+  fi
+}
+
 publish_api() {
   local api="https://api.github.com/repos/${REPO}/releases"
   local code payload
@@ -49,10 +63,7 @@ publish_api() {
     curl -sS -X PATCH -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
       -d "$(python3 -c "import json; print(json.dumps({'body': open('${NOTES}').read()}))")" \
       "$api/${id}" >/dev/null
-    curl -sS -X POST -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
-      -H "Content-Type: application/octet-stream" \
-      --data-binary @"${APK}" \
-      "$api/${id}/assets?name=TuneFriend-v${VERSION}.apk" >/dev/null
+    upload_apk "$id"
     echo "Updated release $TAG via API"
   else
     payload=$(python3 -c "import json; print(json.dumps({'tag_name':'${TAG}','name':'TuneFriend ${TAG}','body':open('${NOTES}').read(),'draft':False,'make_latest':'true'}))")
@@ -60,10 +71,7 @@ publish_api() {
       -d "$payload" "$api" >/tmp/tf-release.json
     local id
     id=$(python3 -c "import json; print(json.load(open('/tmp/tf-release.json'))['id'])")
-    curl -sS -X POST -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
-      -H "Content-Type: application/octet-stream" \
-      --data-binary @"${APK}" \
-      "$api/${id}/assets?name=TuneFriend-v${VERSION}.apk" >/dev/null
+    upload_apk "$id"
     echo "Created release $TAG via API"
   fi
 }

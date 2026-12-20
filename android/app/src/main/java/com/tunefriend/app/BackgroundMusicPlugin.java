@@ -75,11 +75,15 @@ public class BackgroundMusicPlugin extends Plugin {
         intent.putExtra("url", url);
         intent.putExtra("title", call.getString("title", ""));
         intent.putExtra("artist", call.getString("artist", ""));
+        intent.putExtra("album", call.getString("album", ""));
+        intent.putExtra("durationMs", call.getInt("durationMs", 0));
         intent.putExtra("artworkUrl", call.getString("artworkUrl", ""));
         intent.putExtra("trackId", call.getString("trackId", ""));
         intent.putExtra("nextUrl", call.getString("nextUrl", ""));
         intent.putExtra("nextTitle", call.getString("nextTitle", ""));
         intent.putExtra("nextArtist", call.getString("nextArtist", ""));
+        intent.putExtra("nextAlbum", call.getString("nextAlbum", ""));
+        intent.putExtra("nextDurationMs", call.getInt("nextDurationMs", 0));
         intent.putExtra("nextArtworkUrl", call.getString("nextArtworkUrl", ""));
         intent.putExtra("nextTrackId", call.getString("nextTrackId", ""));
         putModeExtras(intent, call);
@@ -105,6 +109,8 @@ public class BackgroundMusicPlugin extends Plugin {
         intent.putExtra("nextUrl", nextUrl);
         intent.putExtra("nextTitle", call.getString("nextTitle", ""));
         intent.putExtra("nextArtist", call.getString("nextArtist", ""));
+        intent.putExtra("nextAlbum", call.getString("nextAlbum", ""));
+        intent.putExtra("nextDurationMs", call.getInt("nextDurationMs", 0));
         intent.putExtra("nextArtworkUrl", call.getString("nextArtworkUrl", ""));
         intent.putExtra("nextTrackId", call.getString("nextTrackId", ""));
         putModeExtras(intent, call);

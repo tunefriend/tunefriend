@@ -96,6 +96,8 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
 
     private String currentTitle = "";
     private String currentArtist = "";
+    private String currentAlbum = "";
+    private int currentDurationMs = 0;
     private String currentArtworkUrl = "";
     private String currentTrackId = "";
     private Bitmap currentAlbumArt = null;
@@ -104,6 +106,8 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
     private String nextUrl = null;
     private String nextTitle = "";
     private String nextArtist = "";
+    private String nextAlbum = "";
+    private int nextDurationMs = 0;
     private String nextArtworkUrl = "";
     private String nextTrackId = "";
     private boolean isPrepared = false;
@@ -148,6 +152,8 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
         String url;
         String title;
         String artist;
+        String album;
+        int durationMs;
         String artworkUrl;
         String trackId;
     }
@@ -360,11 +366,15 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
                     intent.getStringExtra("artist"),
                     intent.getStringExtra("artworkUrl"),
                     intent.getStringExtra("trackId"),
+                    intent.getStringExtra("album"),
+                    intent.getIntExtra("durationMs", 0),
                     intent.getStringExtra("nextUrl"),
                     intent.getStringExtra("nextTitle"),
                     intent.getStringExtra("nextArtist"),
                     intent.getStringExtra("nextArtworkUrl"),
-                    intent.getStringExtra("nextTrackId")
+                    intent.getStringExtra("nextTrackId"),
+                    intent.getStringExtra("nextAlbum"),
+                    intent.getIntExtra("nextDurationMs", 0)
                 );
                 break;
             case ACTION_SET_NEXT:
@@ -374,7 +384,9 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
                     intent.getStringExtra("nextTitle"),
                     intent.getStringExtra("nextArtist"),
                     intent.getStringExtra("nextArtworkUrl"),
-                    intent.getStringExtra("nextTrackId")
+                    intent.getStringExtra("nextTrackId"),
+                    intent.getStringExtra("nextAlbum"),
+                    intent.getIntExtra("nextDurationMs", 0)
                 );
                 break;
             case ACTION_PAUSE:
@@ -564,17 +576,28 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
         recentTrackIds.clear();
         TrackInfo first = tracks.get(0);
         play(first.url, first.title, first.artist, first.artworkUrl, first.trackId,
-            null, "", "", "", "");
+            first.album, first.durationMs, null, "", "", "", "", "", 0);
         refreshLegacyNextFromQueue();
         notifyBrowseTreeChanged();
     }
 
-    private void setNextTrackInfo(String url, String title, String artist, String artworkUrl, String trackId) {
+    private void setNextTrackInfo(String url, String title, String artist, String artworkUrl, String trackId,
+                                  String album, int durationMs) {
         nextUrl = url;
         nextTitle = title != null ? title : "";
         nextArtist = artist != null ? artist : "";
+        nextAlbum = album != null ? album : "";
+        nextDurationMs = Math.max(0, durationMs);
         nextArtworkUrl = artworkUrl != null ? artworkUrl : "";
         nextTrackId = trackId != null ? trackId : "";
+    }
+
+    /** Queue JSON may send durationMs, or Subsonic duration in seconds. */
+    private static int durationMsFrom(JSONObject obj) {
+        int ms = obj.optInt("durationMs", 0);
+        if (ms > 0) return ms;
+        int seconds = obj.optInt("duration", 0);
+        return seconds > 0 ? seconds * 1000 : 0;
     }
 
     private void applyQueueFromIntent(Intent intent) {
@@ -593,6 +616,8 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
                 track.url = obj.optString("url", "");
                 track.title = obj.optString("title", "");
                 track.artist = obj.optString("artist", "");
+                track.album = obj.optString("album", "");
+                track.durationMs = durationMsFrom(obj);
                 track.artworkUrl = obj.optString("artworkUrl", "");
                 track.trackId = obj.optString("trackId", "");
                 if (!track.url.isEmpty()) playQueue.add(track);
@@ -697,11 +722,12 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
     private void refreshLegacyNextFromQueue() {
         int nextIdx = computeNextQueueIndex();
         if (nextIdx < 0) {
-            setNextTrackInfo(null, "", "", "", "");
+            setNextTrackInfo(null, "", "", "", "", "", 0);
             return;
         }
         TrackInfo next = playQueue.get(nextIdx);
-        setNextTrackInfo(next.url, next.title, next.artist, next.artworkUrl, next.trackId);
+        setNextTrackInfo(next.url, next.title, next.artist, next.artworkUrl, next.trackId,
+            next.album, next.durationMs);
     }
 
     private boolean advanceToNextTrack() {
@@ -710,9 +736,9 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
             TrackInfo track = playQueue.get(nextIdx);
             queueIndex = nextIdx;
             rememberPlayed(track);
-            setNextTrackInfo(null, "", "", "", "");
+            setNextTrackInfo(null, "", "", "", "", "", 0);
             play(track.url, track.title, track.artist, track.artworkUrl, track.trackId,
-                null, "", "", "", "");
+                track.album, track.durationMs, null, "", "", "", "", "", 0);
             refreshLegacyNextFromQueue();
             if (callback != null) callback.onTrackAdvanced(track.trackId);
             return true;
@@ -724,8 +750,11 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
             String artist = nextArtist;
             String artworkUrl = nextArtworkUrl;
             String trackId = nextTrackId;
-            setNextTrackInfo(null, "", "", "", "");
-            play(url, title, artist, artworkUrl, trackId, null, "", "", "", "");
+            String album = nextAlbum;
+            int durationMs = nextDurationMs;
+            setNextTrackInfo(null, "", "", "", "", "", 0);
+            play(url, title, artist, artworkUrl, trackId, album, durationMs,
+                null, "", "", "", "", "", 0);
             if (callback != null) callback.onTrackAdvanced(trackId);
             return true;
         }
@@ -733,7 +762,9 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
     }
 
     private void play(String url, String title, String artist, String artworkUrl, String trackId,
-                      String nextUrl, String nextTitle, String nextArtist, String nextArtworkUrl, String nextTrackId) {
+                      String album, int durationMs,
+                      String nextUrl, String nextTitle, String nextArtist, String nextArtworkUrl, String nextTrackId,
+                      String nextAlbum, int nextDurationMs) {
         if (url == null || url.isEmpty()) return;
         boolean sameReload = url.equals(currentUrl)
             && trackId != null && trackId.equals(currentTrackId);
@@ -748,6 +779,14 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
         currentArtist = artist != null ? artist : "";
         currentArtworkUrl = artworkUrl != null ? artworkUrl : "";
         currentTrackId = trackId != null ? trackId : "";
+        String albumSafe = album != null ? album : "";
+        if (!sameReload) {
+            currentAlbum = albumSafe;
+            currentDurationMs = Math.max(0, durationMs);
+        } else {
+            if (!albumSafe.isEmpty()) currentAlbum = albumSafe;
+            if (durationMs > 0) currentDurationMs = durationMs;
+        }
         currentAlbumArt = null;
         isPaused = false;
         isPrepared = false;
@@ -755,7 +794,8 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
         wantsToPlay = true;
         syncQueueIndexToCurrentTrack(currentTrackId);
         if (nextUrl != null && !nextUrl.isEmpty()) {
-            setNextTrackInfo(nextUrl, nextTitle, nextArtist, nextArtworkUrl, nextTrackId);
+            setNextTrackInfo(nextUrl, nextTitle, nextArtist, nextArtworkUrl, nextTrackId,
+                nextAlbum, nextDurationMs);
         } else {
             refreshLegacyNextFromQueue();
         }
@@ -809,6 +849,11 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
                     } catch (Exception ignored) {}
                     pendingSeekMs = 0;
                 }
+                try {
+                    int decoded = mp.getDuration();
+                    if (decoded > 0) currentDurationMs = decoded;
+                } catch (Exception ignored) {}
+                updateMetadata();
                 if (wantsToPlay) {
                     if (!hasAudioFocus) requestAudioFocus();
                     mp.start();
@@ -1243,11 +1288,15 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
             currentArtist,
             currentArtworkUrl,
             currentTrackId,
+            currentAlbum,
+            currentDurationMs,
             nextUrl,
             nextTitle,
             nextArtist,
             nextArtworkUrl,
-            nextTrackId
+            nextTrackId,
+            nextAlbum,
+            nextDurationMs
         );
     }
 
@@ -1371,7 +1420,11 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
         if (mediaSession == null) return;
         MediaMetadataCompat.Builder builder = new MediaMetadataCompat.Builder()
             .putString(MediaMetadataCompat.METADATA_KEY_TITLE, currentTitle)
-            .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, currentArtist);
+            .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, currentArtist)
+            .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, currentAlbum != null ? currentAlbum : "");
+        if (currentDurationMs > 0) {
+            builder.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, currentDurationMs);
+        }
         if (currentAlbumArt != null) {
             builder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, currentAlbumArt);
         }
@@ -1616,7 +1669,8 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
                     TrackInfo t = playQueue.get(idx);
                     queueIndex = idx;
                     rememberPlayed(t);
-                    play(t.url, t.title, t.artist, t.artworkUrl, t.trackId, null, "", "", "", "");
+                    play(t.url, t.title, t.artist, t.artworkUrl, t.trackId,
+                        t.album, t.durationMs, null, "", "", "", "", "", 0);
                     refreshLegacyNextFromQueue();
                     if (callback != null) callback.onTrackAdvanced(t.trackId);
                     return;
@@ -1654,7 +1708,8 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
                         queueShuffle = false;
                         TrackInfo t = playQueue.get(playIdx);
                         rememberPlayed(t);
-                        play(t.url, t.title, t.artist, t.artworkUrl, t.trackId, null, "", "", "", "");
+                        play(t.url, t.title, t.artist, t.artworkUrl, t.trackId,
+                            t.album, t.durationMs, null, "", "", "", "", "", 0);
                         refreshLegacyNextFromQueue();
                         notifyBrowseTreeChanged();
                         if (callback != null) callback.onTrackAdvanced(t.trackId);
