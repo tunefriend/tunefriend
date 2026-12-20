@@ -33,6 +33,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.util.Log;
 import android.support.v4.media.MediaBrowserCompat;
 import android.support.v4.media.MediaDescriptionCompat;
 import android.support.v4.media.MediaMetadataCompat;
@@ -118,6 +119,16 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
     private int reloadAttemptCount = 0;
     private int lastProgressPosMs = -1;
     private long lastProgressAt = 0;
+    /** Last position that actually moved. Survives player release, unlike getCurrentPosition(). */
+    private int lastGoodPositionMs = 0;
+    private int reloadPositionMs = 0;
+    /** Real end of track, and no next song was available. Do not replay. */
+    private boolean waitingForNext = false;
+    private boolean reloadScheduled = false;
+    private boolean preparing = false;
+    private int falseEndCount = 0;
+    private long lastFalseEndAt = 0;
+    private static final String TAG = "TuneFriend";
 
     // Faster recovery: Doze + network streams stall without frequent checks.
     private static final long RESUME_WATCHDOG_MS = 8000;
@@ -127,6 +138,11 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
     private final Runnable resumeWatchdog = this::runResumeWatchdog;
     private final Runnable playbackHealthCheck = this::runPlaybackHealthCheck;
     private final Runnable deferredFocusResume = this::tryResumeAfterFocus;
+    private final Runnable pendingReload = () -> {
+        reloadScheduled = false;
+        if (userPaused || !wantsToPlay || waitingForNext) return;
+        reloadCurrentTrackAt(reloadPositionMs);
+    };
 
     private static class TrackInfo {
         String url;
@@ -229,6 +245,11 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
 
     public static boolean wantsToPlay() {
         return instance != null && instance.wantsToPlay;
+    }
+
+    /** Song really ended and the service is waiting for the next one. */
+    public static boolean isWaitingForNext() {
+        return instance != null && instance.waitingForNext;
     }
 
     /** True while the media service process object exists (may be paused). */
@@ -451,7 +472,7 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
      * from screen-on, MainActivity onResume, health checks, and widgets.
      */
     private void ensurePlaying(String reason) {
-        if (userPaused || !wantsToPlay) {
+        if (userPaused || !wantsToPlay || waitingForNext) {
             PlaybackWidgetUpdater.updateAll(this);
             return;
         }
@@ -474,15 +495,13 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
         }
         if (isPrepared && mediaPlayer != null) {
             if (isPlaybackStalled()) {
-                reloadAttemptCount = 0;
-                reloadCurrentTrackAt(getPositionMs());
+                scheduleReloadAt(resumePositionMs());
             } else {
                 recoverPlayback();
             }
             schedulePlaybackHealthCheck();
         } else if (currentUrl != null && !currentUrl.isEmpty()) {
-            reloadAttemptCount = 0;
-            reloadCurrentTrackAt(Math.max(0, getPositionMs()));
+            scheduleReloadAt(resumePositionMs());
         }
         PlaybackWidgetUpdater.updateAll(this);
     }
@@ -716,6 +735,14 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
     private void play(String url, String title, String artist, String artworkUrl, String trackId,
                       String nextUrl, String nextTitle, String nextArtist, String nextArtworkUrl, String nextTrackId) {
         if (url == null || url.isEmpty()) return;
+        boolean sameReload = url.equals(currentUrl)
+            && trackId != null && trackId.equals(currentTrackId);
+        waitingForNext = false;
+        if (!sameReload) {
+            lastGoodPositionMs = 0;
+            reloadAttemptCount = 0;
+            falseEndCount = 0;
+        }
         currentUrl = url;
         currentTitle = title != null ? title : "TuneFriend";
         currentArtist = artist != null ? artist : "";
@@ -726,7 +753,6 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
         isPrepared = false;
         userPaused = false;
         wantsToPlay = true;
-        reloadAttemptCount = 0;
         syncQueueIndexToCurrentTrack(currentTrackId);
         if (nextUrl != null && !nextUrl.isEmpty()) {
             setNextTrackInfo(nextUrl, nextTitle, nextArtist, nextArtworkUrl, nextTrackId);
@@ -763,12 +789,17 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
             mediaPlayer.setDataSource(url);
             mediaPlayer.setOnPreparedListener(mp -> {
                 isPrepared = true;
+                preparing = false;
                 errorSkipCount = 0;
                 reloadAttemptCount = 0;
+                falseEndCount = 0;
+                reloadScheduled = false;
+                mainHandler.removeCallbacks(pendingReload);
                 userPaused = false;
                 lastProgressPosMs = -1;
                 lastProgressAt = SystemClock.elapsedRealtime();
                 if (pendingSeekMs > 0) {
+                    lastGoodPositionMs = pendingSeekMs;
                     try {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                             mp.seekTo((long) pendingSeekMs, MediaPlayer.SEEK_CLOSEST_SYNC);
@@ -791,34 +822,101 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
                 if (callback != null) callback.onPrepared();
             });
             mediaPlayer.setOnCompletionListener(mp -> {
+                if (releasingPlayer) return;
+                int pos = 0;
+                int dur = 0;
+                try {
+                    pos = mp.getCurrentPosition();
+                    dur = mp.getDuration();
+                } catch (Exception ignored) {}
+                int at = pos > 0 ? pos : lastGoodPositionMs;
+                boolean realEnd = isRealTrackEnd(at, dur);
                 isPrepared = false;
-                if (!advanceToNextTrack() && callback != null) {
-                    callback.onEnded();
+                preparing = false;
+                if (!realEnd) {
+                    Log.i(TAG, "false end pos=" + at + " dur=" + dur + " — stay on this song");
+                    scheduleReloadAt(Math.max(0, at));
+                    return;
+                }
+                Log.i(TAG, "real end pos=" + at + " dur=" + dur);
+                lastGoodPositionMs = 0;
+                if (!advanceToNextTrack()) {
+                    // Next song is not available yet. Wait. Do not replay this one.
+                    waitingForNext = true;
+                    isPaused = true;
+                    cancelResumeWatchdog();
+                    cancelPlaybackHealthCheck();
+                    mainHandler.removeCallbacks(pendingReload);
+                    reloadScheduled = false;
+                    updatePlaybackState(false);
+                    updateNotification(false);
+                    PlaybackWidgetUpdater.updateAll(MusicPlaybackService.this);
+                    Log.i(TAG, "waiting for next song");
+                    if (callback != null) callback.onEnded();
                 }
             });
             mediaPlayer.setOnErrorListener((mp, what, extra) -> {
                 if (releasingPlayer) return true;
+                int savedPos = lastGoodPositionMs;
+                try {
+                    int p = mp.getCurrentPosition();
+                    if (p > savedPos) savedPos = p;
+                } catch (Exception ignored) {}
+                Log.i(TAG, "player error what=" + what + " extra=" + extra + " at=" + savedPos);
                 isPrepared = false;
-                int savedPos = getPositionMs();
+                preparing = false;
                 releasePlayer();
-                if (wantsToPlay && reloadAttemptCount < 2 && currentUrl != null && !currentUrl.isEmpty()) {
-                    reloadAttemptCount++;
-                    reloadCurrentTrackAt(savedPos);
-                    return true;
-                }
-                if (errorSkipCount < 3 && advanceToNextTrack()) {
-                    errorSkipCount++;
-                    return true;
-                }
-                errorSkipCount = 0;
-                if (callback != null) callback.onError("Playback error");
+                // Stay on this song. A stall or a dropped stream is not a reason to skip.
+                if (wantsToPlay && !waitingForNext) scheduleReloadAt(savedPos);
                 return true;
             });
+            preparing = true;
             mediaPlayer.prepareAsync();
         } catch (Exception e) {
-            if (callback != null) callback.onError(e.getMessage());
-            stopPlayback();
+            preparing = false;
+            Log.w(TAG, "prepare failed", e);
+            scheduleReloadAt(lastGoodPositionMs);
         }
+    }
+
+    /** True only when playback reached the end of the file, not a dropped stream. */
+    private boolean isRealTrackEnd(int positionMs, int durationMs) {
+        if (durationMs > 0) {
+            int tail = Math.min(3000, Math.max(500, durationMs / 10));
+            // Last few seconds, and not a drop in the first half of the song.
+            return positionMs >= durationMs - tail && positionMs >= durationMs / 2;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastFalseEndAt < 5000) falseEndCount++;
+        else falseEndCount = 1;
+        lastFalseEndAt = now;
+        // Duration unknown. A completion that immediately repeats at the same
+        // spot means the stream is actually over. Otherwise keep this song.
+        return falseEndCount >= 3 && positionMs > 3000;
+    }
+
+    private int resumePositionMs() {
+        int live = 0;
+        if (mediaPlayer != null && isPrepared) {
+            try {
+                live = mediaPlayer.getCurrentPosition();
+            } catch (Exception ignored) {}
+        }
+        return Math.max(live, lastGoodPositionMs);
+    }
+
+    /** Reload this song at the same spot. Never skips, never restarts from zero unless that is the spot. */
+    private void scheduleReloadAt(int positionMs) {
+        if (currentUrl == null || currentUrl.isEmpty()) return;
+        if (userPaused || !wantsToPlay || waitingForNext) return;
+        reloadPositionMs = Math.max(0, positionMs);
+        if (reloadPositionMs > lastGoodPositionMs) lastGoodPositionMs = reloadPositionMs;
+        reloadAttemptCount++;
+        long delay = Math.min(12000L, 400L * reloadAttemptCount);
+        reloadScheduled = true;
+        mainHandler.removeCallbacks(pendingReload);
+        mainHandler.postDelayed(pendingReload, delay);
+        Log.i(TAG, "reload in " + delay + "ms at " + reloadPositionMs);
     }
 
     private void loadArtworkAsync(String artworkUrl) {
@@ -1020,6 +1118,7 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
             lastProgressAt = now;
             return false;
         }
+        if (pos > lastGoodPositionMs) lastGoodPositionMs = pos;
         if (pos > lastProgressPosMs + 400) {
             lastProgressPosMs = pos;
             lastProgressAt = now;
@@ -1037,6 +1136,7 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
         if (!isPrepared || mediaPlayer == null) return;
         try {
             int pos = mediaPlayer.getCurrentPosition();
+            if (pos > lastGoodPositionMs) lastGoodPositionMs = pos;
             if (lastProgressPosMs < 0 || pos > lastProgressPosMs + 400) {
                 lastProgressPosMs = pos;
                 lastProgressAt = SystemClock.elapsedRealtime();
@@ -1045,7 +1145,7 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
     }
 
     private void runResumeWatchdog() {
-        if (userPaused || !wantsToPlay || !isPrepared) {
+        if (userPaused || !wantsToPlay || waitingForNext || !isPrepared) {
             cancelResumeWatchdog();
             return;
         }
@@ -1057,8 +1157,7 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
         if (!isPlayingNow() || isPlaybackStalled()) {
             lastResumeAt = SystemClock.elapsedRealtime();
             if (isPlaybackStalled()) {
-                reloadAttemptCount = 0;
-                reloadCurrentTrackAt(getPositionMs());
+                scheduleReloadAt(resumePositionMs());
             } else {
                 recoverPlayback();
             }
@@ -1071,7 +1170,7 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
     }
 
     private void runPlaybackHealthCheck() {
-        if (userPaused || !wantsToPlay) {
+        if (userPaused || !wantsToPlay || waitingForNext) {
             cancelPlaybackHealthCheck();
             return;
         }
@@ -1080,21 +1179,24 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
             cancelPlaybackHealthCheck();
             return;
         }
+        if (preparing || reloadScheduled) {
+            schedulePlaybackHealthCheck();
+            return;
+        }
         // Keep the FGS alive and re-acquire locks while we still hold focus.
         acquireWakeLock();
         acquireWifiLock();
         noteProgressIfAdvancing();
 
         if (!isPrepared && currentUrl != null && !currentUrl.isEmpty()) {
-            reloadAttemptCount = 0;
-            reloadCurrentTrackAt(0);
+            // Resume the same spot. Never restart at 0 just because the player was released.
+            scheduleReloadAt(resumePositionMs());
             schedulePlaybackHealthCheck();
             return;
         }
 
         if (isPlaybackStalled()) {
-            reloadAttemptCount = 0;
-            reloadCurrentTrackAt(getPositionMs());
+            scheduleReloadAt(resumePositionMs());
         } else if (!isPlayingNow()) {
             recoverPlayback();
         } else {
@@ -1104,7 +1206,7 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
     }
 
     private void recoverPlayback() {
-        if (userPaused || !wantsToPlay) return;
+        if (userPaused || !wantsToPlay || waitingForNext) return;
         // Never steal focus during a call — wait for GAIN + shouldResumeAfterFocus.
         if (!hasAudioFocus) return;
         acquireWakeLock();
@@ -1127,19 +1229,12 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
                 return;
             }
         }
-        if (reloadAttemptCount < 2 && currentUrl != null && !currentUrl.isEmpty()) {
-            reloadAttemptCount++;
-            reloadCurrentTrackAt(getPositionMs());
-            return;
-        }
-        // Stream likely dead (expired URL / network) — skip forward so a long session keeps going.
-        reloadAttemptCount = 0;
-        if (advanceToNextTrack()) {
-            errorSkipCount++;
-        }
+        // Still this song. Skipping here was cutting tracks off mid-play.
+        scheduleReloadAt(resumePositionMs());
     }
 
     private void reloadCurrentTrackAt(int positionMs) {
+        if (waitingForNext || userPaused || !wantsToPlay) return;
         if (currentUrl == null || currentUrl.isEmpty()) return;
         pendingSeekMs = Math.max(0, positionMs);
         play(
@@ -1211,6 +1306,7 @@ public class MusicPlaybackService extends MediaBrowserServiceCompat {
         if (mediaPlayer == null) return;
         releasingPlayer = true;
         isPrepared = false;
+        preparing = false;
         MediaPlayer old = mediaPlayer;
         mediaPlayer = null;
         try {

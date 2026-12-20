@@ -87,8 +87,10 @@ export class Player {
     if (!getNativePlugin()) return;
     this._nativeListenersSet = true;
     onNativeEnded(() => {
-      // Native could not advance its own queue — keep going from the JS queue
-      // with a fresh stream URL (manual Next already worked this way).
+      // Native reached a real end and had no next song. Advance once.
+      // A stall must not come through here — that was skipping mid-song.
+      if (this._endHandled) return;
+      this._endHandled = true;
       this._nativePlaying = false;
       this._pendingNextIndex = -1;
       const nextIdx = this._computeNextIndex();
@@ -123,6 +125,7 @@ export class Player {
         return;
       }
       this._nativePlaying = true;
+      this._endHandled = false;
       this.onPlaybackOk?.();
       this.onStateChange?.();
       // Ensure next track URL is always primed after each prepare
@@ -403,6 +406,19 @@ export class Player {
       // Trust native wantsPlaying only — session.wasPlaying was restarting music
       // over YouTube/calls after a notification when the user had paused or lost focus.
       const wantsPlayback = !!status.wantsPlaying;
+      if (status.ended) {
+        // Real end, next song was missing. Do not replay the finished song.
+        if (!this._endHandled && status.trackId && this.current
+            && String(this.current.id) === String(status.trackId)) {
+          this._endHandled = true;
+          const nextIdx = this._computeNextIndex();
+          if (nextIdx >= 0) {
+            this.index = nextIdx;
+            await this._loadCurrent();
+          }
+        }
+        return;
+      }
       if (!status.prepared && !status.playing && wantsPlayback && this.current && this._canAutoRecover()) {
         await this._loadCurrent();
         return;
